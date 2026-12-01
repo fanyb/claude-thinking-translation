@@ -3,6 +3,7 @@ from contextlib import closing
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 import json
+import plistlib
 import os
 from pathlib import Path
 import sqlite3
@@ -142,14 +143,13 @@ class CCSwitchEntry(unittest.TestCase):
         with (front, tempfile.TemporaryDirectory() as folder,
               ThreadingHTTPServer(('127.0.0.1', 0), TestProvider) as cc,
               ThreadingHTTPServer(('127.0.0.1', 0), gateway.Relay) as translator,
-              patch.object(gateway, 'CC_PORT', front.server_address[1]),
+              patch.object(gateway, 'PORT', translator.server_port),
               patch.object(gateway, 'REPLAY', Path(folder) / 'replay.sqlite3'),
               patch.object(gateway, 'cc_key', return_value=TOKEN),
               patch.object(gateway, 'route_settings', return_value={
                   'original': f'http://127.0.0.1:{cc.server_port}/claude-desktop', 'enabled': True}),
               patch.object(gateway.ENGINE, 'translate', return_value=('检查当前目录。', ''))):
-            front.cc_port = cc.server_port
-            front.translation_port = translator.server_port
+            front.cc_source = ('127.0.0.1', cc.server_port)
             for server in (cc, translator, front):
                 Thread(target=server.serve_forever, daemon=True).start()
             def request(path, body=None, headers=AUTH):
@@ -160,7 +160,7 @@ class CCSwitchEntry(unittest.TestCase):
                     return reply.status, reply.read()
 
             try:
-                self.assertTrue(gateway.cc_entry_ready())
+                self.assertTrue(gateway.cc_entry_ready('127.0.0.1', front.server_address[1]))
                 self.assertEqual(request('/health', headers={})[0], 200)
                 self.assertEqual(request('/claude-desktop/v1/models', headers={})[0], 401)
                 self.assertEqual(request('/claude-desktop/v1/models')[0], 200)
@@ -182,51 +182,77 @@ class CCSwitchEntry(unittest.TestCase):
                 for server in (front, translator, cc):
                     server.shutdown()
 
-    def test_preparation_keeps_cc_switch_profile_owned_by_cc_switch(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            profile = root / (gateway.CC_PROFILE_ID + '.json')
-            route = root / 'route.json'
-            launch_agent = root / 'agent.plist'
-            db = root / 'cc-switch.db'
-            original_url = f'http://127.0.0.1:{gateway.CC_PORT}/claude-desktop'
-            starting_profile = {'inferenceGatewayBaseUrl': original_url}
-            gateway.atomic_json(profile, starting_profile)
-            (root / 'translation-worker').touch()
-            with (patch.object(gateway.sys, 'platform', 'darwin'), patch.object(gateway.os, 'getuid',
-                       create=True, return_value=501),
-                  patch.object(gateway, 'ROOT', root), patch.object(gateway, 'ROUTE', route),
-                  patch.object(gateway, 'CC_DB', db), patch.object(gateway, 'cc_key', return_value=TOKEN),
-                  patch.object(gateway, 'cc_entry_plist', return_value=launch_agent),
-                  patch.object(gateway, 'desktop_library', return_value=root / 'profiles'),
-                  patch.object(gateway, 'active_profile', return_value=(profile, starting_profile)) as active,
-                  patch.object(gateway, 'probe', return_value=(True, b'{"service":"claude-offline-translation"}')),
-                  patch.object(gateway, 'cc_entry_ready', return_value=True) as ready,
-                  patch.object(gateway, 'sleep'), patch.object(gateway, 'replay_ready', return_value=True),
-                  patch.object(gateway, 'check_translation'), patch.object(gateway.subprocess, 'run') as launchctl):
-                launchctl.return_value.returncode = 1
-                ready.return_value = False
-                with self.assertRaisesRegex(ValueError, '15721'):
-                    gateway.prepare_cc_entry()
-                self.assertFalse(route.exists())
-                self.assertFalse(launch_agent.exists())
-                self.assertEqual(launchctl.call_args.args[0][1], 'bootout')
-                ready.return_value = True
-                self.assertIn('::1', gateway.prepare_cc_entry())
-                self.assertEqual(gateway.load(profile), starting_profile)
-                self.assertEqual(gateway.load(route), {'original': original_url, 'enabled': True})
-                active.return_value = (profile, {'inferenceGatewayBaseUrl': gateway.CC_DESKTOP_URL})
-                self.assertEqual(gateway.set_mode('status'), '离线翻译已开启')
-                self.assertEqual(gateway.set_mode('direct'), gateway.CC_RESTORE)
-                gateway.set_mode('off')
-                self.assertEqual(gateway.set_mode('status'), '已恢复英文')
-                gateway.set_mode('on')
-                self.assertEqual(gateway.set_mode('status'), '离线翻译已开启')
-                gateway.atomic_json(db.with_name('settings.json'), {'proxyClientHost': '::1'})
-                with self.assertRaisesRegex(ValueError, '清空连接地址'):
+    def test_preparation_discovers_nondefault_port_and_active_profile(self):
+        cases = [('127.0.0.8', 18101, '::1', False), ('::1', 28102, '127.0.0.1', True)]
+        for host, port, alias, custom_db in cases:
+            with self.subTest(host=host), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                profile = root / '60708a9a-3751-4daf-ad88-4750ae6e170b.json'
+                route = root / 'route.json'
+                launch_agent = root / 'agent.plist'
+                default_db = root / '.cc-switch/cc-switch.db'
+                db = root / 'custom folder/cc-switch.db' if custom_db else default_db
+                db.parent.mkdir()
+                default_db.parent.mkdir(exist_ok=True)
+                if custom_db:
+                    store = root / 'Library/Application Support/com.ccswitch.desktop/app_paths.json'
+                    store.parent.mkdir(parents=True)
+                    gateway.atomic_json(store, {'app_config_dir_override': '~/custom folder'})
+                original_url = gateway.desktop_url(host, port)
+                entry_url = gateway.desktop_url(alias, port)
+                starting_profile = {'inferenceProvider': 'gateway', 'inferenceGatewayBaseUrl': original_url}
+                gateway.atomic_json(root / '_meta.json', {'appliedId': profile.stem})
+                gateway.atomic_json(profile, starting_profile)
+                (root / 'translation-worker').touch()
+                with closing(sqlite3.connect(db)) as writer, writer:
+                    writer.execute('CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT)')
+                    writer.execute('INSERT INTO settings VALUES (?, ?)', ('claude_desktop_gateway_token', TOKEN))
+                    writer.execute('CREATE TABLE proxy_config (app_type TEXT PRIMARY KEY, listen_address TEXT, listen_port INTEGER)')
+                    writer.execute("INSERT INTO proxy_config VALUES ('claude', ?, ?)", (host, port))
+                before = db.read_bytes()
+                with (patch.object(gateway.sys, 'platform', 'darwin'), patch.object(gateway.os, 'getuid',
+                           create=True, return_value=501), patch.object(gateway.Path, 'home', return_value=root),
+                      patch.object(gateway, 'ROOT', root), patch.object(gateway, 'ROUTE', route),
+                      patch.object(gateway, 'CC_DB', default_db),
+                      patch.object(gateway, 'cc_entry_plist', return_value=launch_agent),
+                      patch.object(gateway, 'desktop_library', return_value=root),
+                      patch.object(gateway, 'probe', return_value=(True, b'{"service":"claude-offline-translation"}')) as probe,
+                      patch.object(gateway, 'cc_entry_ready', return_value=False) as ready,
+                      patch.object(gateway, 'sleep'), patch.object(gateway, 'replay_ready', return_value=True),
+                      patch.object(gateway, 'check_translation'), patch.object(gateway.subprocess, 'run') as launchctl):
+                    launchctl.return_value.returncode = 1
+                    with self.assertRaisesRegex(ValueError, str(port)):
+                        gateway.prepare_cc_entry()
+                    self.assertFalse(route.exists())
+                    self.assertFalse(launch_agent.exists())
+                    self.assertEqual(launchctl.call_args.args[0][1], 'bootout')
+                    ready.return_value = True
+                    self.assertIn(entry_url, gateway.prepare_cc_entry())
+                    probe.assert_any_call(port, '/claude-desktop/v1/models', {'Authorization': 'Bearer ' + TOKEN}, host=host)
+                    self.assertEqual(gateway.load(profile), starting_profile)
+                    self.assertEqual(gateway.load(route), {'original': original_url, 'enabled': True})
+                    job = plistlib.loads(launch_agent.read_bytes())
+                    self.assertEqual(job['ProgramArguments'][-1], original_url)
+                    gateway.atomic_json(profile, {**starting_profile, 'inferenceGatewayBaseUrl': entry_url})
+                    self.assertEqual(gateway.set_mode('status'), '离线翻译已开启')
+                    self.assertEqual(gateway.set_mode('direct'), gateway.CC_RESTORE)
+                    gateway.set_mode('off')
+                    self.assertEqual(gateway.set_mode('status'), '已恢复英文')
+                    gateway.set_mode('on')
+                    self.assertEqual(gateway.set_mode('status'), '离线翻译已开启')
+                    with self.assertRaisesRegex(ValueError, '配置还在使用翻译'):
+                        gateway.check_detached()
+                    gateway.atomic_json(profile, starting_profile)
+                    gateway.atomic_json(default_db.with_name('settings.json'), {'proxyClientHost': alias})
+                    with self.assertRaisesRegex(ValueError, '还原原来的连接地址'):
+                        gateway.check_detached()
+                    gateway.atomic_json(default_db.with_name('settings.json'), {})
                     gateway.check_detached()
-                gateway.atomic_json(db.with_name('settings.json'), {})
-                gateway.check_detached()
+                    if not custom_db:
+                        job['ProgramArguments'].pop()
+                        launch_agent.write_bytes(plistlib.dumps(job))
+                        self.assertIn(entry_url, gateway.prepare_cc_entry())
+                    self.assertEqual(db.read_bytes(), before)
 
 
 class OrcaLauncher(unittest.TestCase):

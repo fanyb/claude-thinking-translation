@@ -60,7 +60,6 @@ else:
 MANAGER = RUNTIME / 'install.py'
 KEY = RUNTIME / 'service.key'
 LOG = RUNTIME / 'status.log'
-PANEL_URL = f'{gateway.ORIGIN}/_panel'
 APPLE_APP = HOME / 'Applications/Claude 思考翻译.app'
 
 
@@ -69,7 +68,10 @@ def call_gateway(*args, root=RUNTIME, python=PYTHON):
 
 
 def service_request(method, endpoint):
-    connection = HTTPConnection('127.0.0.1', gateway.PORT, timeout=1)
+    port = gateway.service_port(RUNTIME)
+    if not port:
+        return False
+    connection = HTTPConnection('127.0.0.1', port, timeout=1)
     try:
         connection.request(method, endpoint, headers={'X-Translation-Service-Key': KEY.read_text(encoding='ascii')})
         response = connection.getresponse()
@@ -91,7 +93,7 @@ def start():
     if running():
         return
     if port_in_use():
-        raise ValueError(f'端口 {gateway.PORT} 已被其他服务占用。')
+        raise ValueError(f'端口 {gateway.service_port(RUNTIME)} 已被其他服务占用。')
     detach = {'creationflags': subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {'start_new_session': True}
     with LOG.open('ab') as log:
         child = subprocess.Popen([str(PYTHON), '-X', 'utf8', str(RUNTIME / 'gateway.py'), 'serve'],
@@ -130,9 +132,16 @@ def remove_runtime():
 
 
 def port_in_use():
+    port = gateway.service_port(RUNTIME)
+    if not port:
+        return False
     with socket.socket() as sock:
         sock.settimeout(0.5)
-        return sock.connect_ex(('127.0.0.1', gateway.PORT)) == 0
+        return sock.connect_ex(('127.0.0.1', port)) == 0
+
+
+def panel_url():
+    return gateway.origin('127.0.0.1', gateway.service_port(RUNTIME)) + '/_panel'
 
 
 def write_entry(path, operation):
@@ -145,7 +154,7 @@ def write_entry(path, operation):
         subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', command], env=env, check=True)
     elif MAC:
         entry = {'Label': MAC_LABEL, 'RunAtLoad': True, 'ProgramArguments':
-                 [str(PYTHON), '-X', 'utf8', str(MANAGER), operation]} if operation == 'start' else {'URL': PANEL_URL}
+                 [str(PYTHON), '-X', 'utf8', str(MANAGER), operation]} if operation == 'start' else {'URL': panel_url()}
         path.write_bytes(plistlib.dumps(entry))
     else:
         def escape(path):
@@ -167,11 +176,11 @@ def open_panel(portable):
     has_desktop = WINDOWS or MAC or os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')
     if has_desktop:
         try:
-            if webbrowser.open(PANEL_URL):
+            if webbrowser.open(panel_url()):
                 return
         except (OSError, webbrowser.Error):
             pass
-    print(f'图形面板地址 {PANEL_URL}')
+    print(f'图形面板地址 {panel_url()}')
 
 
 def download_model():
@@ -204,8 +213,8 @@ def install_portable():
         raise ValueError('Argos 安装需要 Python 3.10 或以上，推荐 3.12。')
     if MAC and (APPLE / 'gateway.py').exists():
         raise ValueError('已存在 macOS 离线版。可继续使用，或恢复直连并卸载后再安装 Argos。')
-    if any(path.exists() or path.is_symlink() for path in (RUNTIME, AUTOSTART, SHORTCUT)) or port_in_use():
-        raise ValueError(f'已有安装或端口占用。请先运行 status 检查。安装目录 {RUNTIME}')
+    if any(path.exists() or path.is_symlink() for path in (RUNTIME, AUTOSTART, SHORTCUT)):
+        raise ValueError(f'已有安装文件。请先运行 status 检查。安装目录 {RUNTIME}')
     RUNTIME.mkdir(mode=0o700, parents=True)
     try:
         for file in ('gateway.py', 'argos_worker.py', 'install.py', 'panel.html'):
@@ -223,6 +232,7 @@ def install_portable():
             download_model()
         if call_gateway('self-test') or call_gateway('check-translation'):
             raise ValueError('翻译组件自检失败。')
+        gateway.atomic_json(RUNTIME / 'port.json', {'port': 0})
         KEY.write_text(secrets.token_hex(32), encoding='ascii')
         start()
         write_entry(AUTOSTART, 'start')

@@ -7,6 +7,7 @@ import http.client
 from contextlib import closing
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import ip_address
 import json
 import os
 from pathlib import Path
@@ -36,14 +37,9 @@ CLI_KEY = ROOT / 'cli.key'
 REPLAY = ROOT / 'replay.sqlite3'
 CC_DB = Path.home() / '.cc-switch/cc-switch.db'
 SERVICE_KEY = ROOT / 'service.key'
-PORT = 15722
-ORIGIN = f'http://127.0.0.1:{PORT}'
-LOCAL_URL = f'{ORIGIN}/claude-desktop'
-CC_PORT = 15721
-CC_DESKTOP_URL = f'http://[::1]:{CC_PORT}/claude-desktop'
-CC_PROFILE_ID = '00000000-0000-4000-8000-000000157210'
+LEGACY_PORT = 15722
 CC_ENTRY_LABEL = 'local.codex.claude-offline-translation-cc-switch'
-CC_RESTORE = '在 CC Switch 的「设置 → 本地路由」清空连接地址并保存，再退出并重新打开 Claude。'
+CC_RESTORE = '在 CC Switch 的「设置 → 本地路由」还原原来的连接地址（原来为空就清空），保存后退出并重新打开 Claude。'
 CC_ENTRY_HEALTH = b'CC Switch translation entry\n'
 PANEL = ROOT / 'panel.html'
 PANEL_CSRF = secrets.token_urlsafe(32)
@@ -75,19 +71,49 @@ def atomic_json(path, data, mode=0o600):
         temp.unlink(missing_ok=True)
 
 
+def service_port(root=ROOT):
+    path = root / 'port.json'
+    port = load(path).get('port') if path.is_file() else LEGACY_PORT
+    if type(port) is not int or not 0 <= port <= 65535:
+        raise ValueError('翻译服务端口配置无效。')
+    return port
+
+
+PORT = service_port()
+
+
+def origin(host, port):
+    authority = f'[{host}]' if ':' in host else host
+    return f'http://{authority}:{port}'
+
+
+def desktop_url(host, port):
+    return origin(host, port) + '/claude-desktop'
+
+
 def route_settings():
     return load(ROUTE) if ROUTE.exists() else {}
+
+
+def loopback(host):
+    if host == 'localhost':
+        return '127.0.0.1'
+    address = ip_address(host)
+    if address.is_loopback:
+        return str(address)
+    raise ValueError('CC Switch 网关必须能通过本机回环地址访问。')
 
 
 def local_upstream(url):
     if not isinstance(url, str):
         raise ValueError('找不到原来的 CC Switch 网关地址。')
     parts = urlsplit(url)
-    if (parts.scheme != 'http' or parts.hostname not in ('localhost', '127.0.0.1')
-            or parts.port in (None, PORT) or parts.netloc != f'{parts.hostname}:{parts.port}'
-            or parts.path.rstrip('/') != '/claude-desktop' or parts.query or parts.fragment):
+    host = loopback(parts.hostname)
+    if (parts.scheme != 'http' or not parts.port or (host == '127.0.0.1' and parts.port == PORT)
+            or parts.username is not None or parts.path.rstrip('/') != '/claude-desktop'
+            or parts.query or parts.fragment):
         raise ValueError('当前配置不是 CC Switch 的本地 Claude Desktop 网关。')
-    return parts.port
+    return host, parts.port
 
 
 def desktop_library():
@@ -112,7 +138,7 @@ def active_profile():
     if not (library / '_meta.json').is_file():
         raise ValueError('Claude Desktop 没有可用的 CC Switch Gateway 配置。')
     profile_id = load(library / '_meta.json').get('appliedId', '')
-    if not isinstance(profile_id, str) or not re.fullmatch('[a-f0-9-]{36}', profile_id):
+    if not isinstance(profile_id, str) or not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', profile_id, re.I):
         raise ValueError('Claude Desktop 没有正在使用的 Gateway 配置。')
     path = library / (profile_id + '.json')
     record = load(path)
@@ -122,27 +148,57 @@ def active_profile():
 
 
 def check_detached():
-    using_entry = sys.platform == 'darwin' and cc_entry_plist().is_file()
+    entry = cc_entry_source() if sys.platform == 'darwin' else None
     for path in desktop_library().glob('*.json'):
         if path.name.startswith('_'):
             continue
         url = load(path).get('inferenceGatewayBaseUrl')
-        if isinstance(url, str) and (url.rstrip('/') == LOCAL_URL
-                                     or using_entry and url.rstrip('/') == CC_DESKTOP_URL):
+        if attached_to(url, entry):
             raise ValueError('有 Claude Desktop 配置还在使用翻译。请先恢复直连，或在 CC Switch 重新应用该配置。')
-    settings = CC_DB.with_name('settings.json')
-    if (using_entry and settings.is_file()
-            and load(settings).get('proxyClientHost') == '::1'):
+    if entry and cc_client_host() == cc_entry_host(entry[0]):
         raise ValueError(CC_RESTORE)
 
 
+def cc_database():
+    home = Path.home()
+    if sys.platform == 'darwin':
+        data = home / 'Library/Application Support'
+    elif os.name == 'nt':
+        data = Path(os.environ.get('APPDATA') or home / 'AppData/Roaming')
+    else:
+        xdg = Path(os.environ.get('XDG_DATA_HOME', ''))
+        data = xdg if xdg.is_absolute() else home / '.local/share'
+    store = data / 'com.ccswitch.desktop/app_paths.json'
+    if store.is_file():
+        raw = load(store).get('app_config_dir_override')
+        if isinstance(raw, str) and raw.strip():
+            raw = raw.strip()
+            if raw == '~' or raw.startswith(('~/', '~\\')):
+                raw = str(home / raw[2:])
+            directory = Path(raw)
+            if directory.is_absolute() and directory.is_dir():
+                return directory / CC_DB.name
+    return CC_DB
+
+
 def cc_key():
-    with closing(sqlite3.connect(CC_DB.as_uri() + '?mode=ro', uri=True, timeout=2)) as db:
+    with closing(sqlite3.connect(cc_database().as_uri() + '?mode=ro', uri=True, timeout=2)) as db:
         row = db.execute("SELECT value FROM settings WHERE key='claude_desktop_gateway_token'").fetchone()
     return row[0].strip() if row else ''
 
 
+def cc_listener():
+    with closing(sqlite3.connect(cc_database().as_uri() + '?mode=ro', uri=True, timeout=2)) as db:
+        row = db.execute("SELECT listen_address, listen_port FROM proxy_config WHERE app_type='claude'").fetchone()
+    if not row or type(row[1]) is not int or not 1 <= row[1] <= 65535:
+        raise ValueError('请先启动 CC Switch 的本地路由，再准备翻译入口。')
+    address, port = row
+    return loopback({'0.0.0.0': '127.0.0.1', '::': '::1'}.get(address, address)), port
+
+
 def probe(port, path, headers=None, host='127.0.0.1'):
+    if not port:
+        return False, b''
     conn = http.client.HTTPConnection(host, port, timeout=4)
     try:
         conn.request('GET', path, headers=headers or {})
@@ -273,7 +329,7 @@ def launch_cli(args):
             healthy, health = probe(PORT, '/_health')
             if not healthy or json.loads(health).get('cli') is not True:
                 raise ValueError('CLI 翻译服务暂时不可用。可运行普通 claude 暂时恢复直连。')
-            options['env'] = {'ANTHROPIC_BASE_URL': f'http://127.0.0.1:{PORT}/cli/{ticket}'}
+            options['env'] = {'ANTHROPIC_BASE_URL': origin('127.0.0.1', PORT) + f'/cli/{ticket}'}
             display = []
             options['showThinkingSummaries'] = True
             if sys.stdin.isatty() and sys.stdout.isatty() and '-p' not in args and '--print' not in args:
@@ -296,14 +352,14 @@ def set_mode(command):
     path, profile = active_profile()
     previous = profile.get('inferenceGatewayBaseUrl')
     route = route_settings()
-    cc_entry = (sys.platform == 'darwin' and cc_entry_plist().is_file()
-                and isinstance(previous, str) and previous.rstrip('/') == CC_DESKTOP_URL)
-    attached = previous == LOCAL_URL or cc_entry
+    entry = cc_entry_source() if sys.platform == 'darwin' else None
+    cc_entry = entry and is_cc_entry(previous, entry)
+    attached = attached_to(previous, entry)
     try:
         healthy, service = probe(PORT, '/_health')
         healthy = healthy and json.loads(service).get('service') == 'claude-offline-translation'
         if healthy and cc_entry:
-            healthy = cc_entry_ready()
+            healthy = cc_entry_ready(*entry)
     except (OSError, ValueError, AttributeError, http.client.HTTPException):
         healthy = False
     if command == 'status':
@@ -327,10 +383,11 @@ def set_mode(command):
             atomic_json(ROUTE, {**route, 'enabled': False})
         return '已恢复英文。发送下一条消息时生效。'
     original = route.get('original') if attached else previous
-    upstream_port = local_upstream(original)
+    upstream_host, upstream_port = local_upstream(original)
     if not healthy:
         raise ValueError('本地翻译服务未启动，Claude 的配置保持原样。')
-    ok, _ = probe(upstream_port, '/claude-desktop/v1/models', {'Authorization': 'Bearer ' + cc_key()})
+    ok, _ = probe(upstream_port, '/claude-desktop/v1/models', {'Authorization': 'Bearer ' + cc_key()},
+                  host=upstream_host)
     if not ok:
         raise ValueError('CC Switch 网关没有通过健康检查，Claude 的配置保持原样。')
     if not replay_ready():
@@ -338,7 +395,7 @@ def set_mode(command):
     check_translation()
     atomic_json(ROUTE, {'original': original, 'enabled': True})
     if not attached:
-        write_profile(path, previous, LOCAL_URL)
+        write_profile(path, previous, desktop_url('127.0.0.1', PORT))
         return '已连接离线翻译。退出并重新打开 Claude 后生效。'
     return '已开启离线翻译。发送下一条消息时生效。'
 
@@ -347,25 +404,63 @@ def cc_entry_plist():
     return Path.home() / 'Library/LaunchAgents' / (CC_ENTRY_LABEL + '.plist')
 
 
-def cc_entry_ready():
-    ok, raw = probe(CC_PORT, '/_cc_entry', host='::1')
+def cc_client_host():
+    settings = CC_DB.with_name('settings.json')
+    if not settings.is_file():
+        return ''
+    host = (load(settings).get('proxyClientHost') or '').strip().strip('[]')
+    try:
+        return str(ip_address(host))
+    except ValueError:
+        return host
+
+
+def cc_entry_host(upstream_host):
+    return '127.0.0.1' if upstream_host == '::1' else '::1'
+
+
+def cc_entry_source():
+    plist = cc_entry_plist()
+    if not plist.is_file():
+        return None
+    args = plistlib.loads(plist.read_bytes())['ProgramArguments']
+    # v1.2.1 LaunchAgents did not take an address argument.
+    return local_upstream(args[3] if len(args) > 3 else route_settings().get('original'))
+
+
+def is_cc_entry(url, entry):
+    host, port = entry
+    try:
+        return local_upstream(url) == (cc_entry_host(host), port)
+    except ValueError:
+        return False
+
+
+def attached_to(url, entry):
+    return isinstance(url, str) and (url.rstrip('/') == desktop_url('127.0.0.1', PORT)
+                                     or bool(entry and is_cc_entry(url, entry)))
+
+
+def cc_entry_ready(upstream_host, port):
+    ok, raw = probe(port, '/_cc_entry', host=cc_entry_host(upstream_host))
     return ok and raw == CC_ENTRY_HEALTH
 
 
 def prepare_cc_entry():
     if sys.platform != 'darwin' or not (ROOT / 'translation-worker').is_file():
         raise ValueError('CC Switch 连接入口仅用于 macOS 系统离线版。')
-    path, profile = active_profile()
+    _, profile = active_profile()
     previous = profile.get('inferenceGatewayBaseUrl')
     route = route_settings()
-    original = route.get('original') if previous == LOCAL_URL else previous
-    cc_route = isinstance(previous, str) and previous.rstrip('/') == CC_DESKTOP_URL
-    if path.stem != CC_PROFILE_ID or (not cc_route and local_upstream(original) != CC_PORT):
-        raise ValueError('请先在 CC Switch 开启 Claude Desktop 路由，使用默认的 IPv4 监听地址和端口。')
-    original = f'http://127.0.0.1:{CC_PORT}/claude-desktop'
-    headers = {'Authorization': 'Bearer ' + cc_key()}
-    if not probe(CC_PORT, '/claude-desktop/v1/models', headers)[0]:
-        raise ValueError('CC Switch 的 IPv4 模型入口未通过检查。')
+    upstream_host, port = cc_listener()
+    host, profile_port = local_upstream(route.get('original') if attached_to(previous, None) else previous)
+    entry_host = cc_entry_host(upstream_host)
+    if profile_port != port or host not in (upstream_host, entry_host):
+        raise ValueError('Claude Desktop 当前配置与 CC Switch 本地监听地址不匹配。请在 CC Switch 重新应用路由。')
+    original = desktop_url(upstream_host, port)
+    key = cc_key()
+    if not key or not probe(port, '/claude-desktop/v1/models', {'Authorization': 'Bearer ' + key}, host=upstream_host)[0]:
+        raise ValueError('CC Switch 的本地模型入口未通过检查。')
     healthy, service = probe(PORT, '/_health')
     if not healthy or json.loads(service).get('service') != 'claude-offline-translation' or not replay_ready():
         raise ValueError('本地翻译服务未通过检查。')
@@ -378,15 +473,17 @@ def prepare_cc_entry():
     log = str(ROOT / 'desktop-entry.log')
     config = {
         'Label': CC_ENTRY_LABEL,
-        'ProgramArguments': [sys.executable, str(Path(__file__).resolve()), 'serve-cc-entry'],
+        'ProgramArguments': [sys.executable, str(Path(__file__).resolve()), 'serve-cc-entry', original],
         'EnvironmentVariables': {'HOME': str(Path.home())},
         'KeepAlive': True, 'ThrottleInterval': 3, 'StandardErrorPath': log,
     }
     created = False
     try:
         if plist.exists():
-            if plistlib.loads(plist.read_bytes()) != config:
-                raise ValueError('CC Switch 翻译入口已有其他启动配置。')
+            existing = plistlib.loads(plist.read_bytes())
+            legacy = {**config, 'ProgramArguments': config['ProgramArguments'][:-1]}
+            if existing != config and not (existing == legacy and cc_entry_source() == (upstream_host, port)):
+                raise ValueError('本机已有另一套 CC Switch 翻译入口。请先恢复原来的连接地址并卸载旧入口。')
         else:
             plist.parent.mkdir(parents=True, exist_ok=True)
             with plist.open('xb') as file:
@@ -397,13 +494,13 @@ def prepare_cc_entry():
                            capture_output=True, check=True, timeout=5)
         for _ in range(16):
             try:
-                if cc_entry_ready():
+                if cc_entry_ready(upstream_host, port):
                     break
             except (OSError, ValueError, AttributeError, http.client.HTTPException):
                 pass
             sleep(0.25)
         else:
-            raise ValueError('无法连接本机 [::1]:15721。请检查是否已有程序占用该地址。')
+            raise ValueError(f'无法连接 {desktop_url(entry_host, port)}。请检查是否已有程序占用该地址和端口。')
         atomic_json(ROUTE, {**route, 'original': original, 'enabled': True})
     except Exception:
         if created:
@@ -412,7 +509,9 @@ def prepare_cc_entry():
             finally:
                 plist.unlink(missing_ok=True)
         raise
-    return '入口已就绪。请在 CC Switch 的「设置 → 本地路由」将连接地址填为 ::1，点击保存。任务结束后退出并重新打开 Claude。'
+    return (f'入口 {desktop_url(entry_host, port)} 已就绪。'
+            f'请在 CC Switch 的「设置 → 本地路由」将连接地址填为 {entry_host} 并保存。'
+            '任务结束后退出并重新打开 Claude。')
 
 
 class CCEntryConnection(BaseRequestHandler):
@@ -438,8 +537,8 @@ class CCEntryConnection(BaseRequestHandler):
                 return
             # shortcut: route one client protocol per TCP connection, add HTTP request dispatch if a client mixes namespaces.
             translate = path.startswith(b'/claude-desktop/v1/')
-            port = self.server.translation_port if translate else self.server.cc_port
-            with socket.create_connection(('127.0.0.1', port), timeout=5) as upstream:
+            target = ('127.0.0.1', PORT) if translate else self.server.cc_source
+            with socket.create_connection(target, timeout=5) as upstream:
                 client.settimeout(180)
                 upstream.settimeout(180)
                 upstream.sendall(prefix)
@@ -462,11 +561,10 @@ class CCEntryServer(ThreadingTCPServer):
     address_family = socket.AF_INET6
     allow_reuse_address = True
     daemon_threads = True
-    translation_port = PORT
-    cc_port = CC_PORT
 
     def server_bind(self):
-        self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        if self.address_family == socket.AF_INET6:
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
         super().server_bind()
 
 
@@ -843,7 +941,7 @@ class Relay(BaseHTTPRequestHandler):
         self.wfile.write(page)
 
     def change_panel(self):
-        if (self.headers.get('Host') != f'127.0.0.1:{PORT}' or self.headers.get('Origin') != ORIGIN
+        if (self.headers.get('Host') != f'127.0.0.1:{PORT}' or self.headers.get('Origin') != origin('127.0.0.1', PORT)
                 or self.headers.get_content_type() != 'application/x-www-form-urlencoded'
                 or self.headers.get('Transfer-Encoding')):
             self.gateway_error(403, 'Forbidden')
@@ -900,8 +998,8 @@ class Relay(BaseHTTPRequestHandler):
                 enabled = cli_mode() == 'on'
             else:
                 route = route_settings()
-                port = local_upstream(route.get('original'))
-                target = urlsplit(f'http://127.0.0.1:{port}')
+                host, port = local_upstream(route.get('original'))
+                target = urlsplit(origin(host, port))
                 upstream_path = self.path
                 messages = self.command == 'POST' and path.path == '/claude-desktop/v1/messages'
                 token = self.headers.get('Authorization', '').strip()
@@ -1054,9 +1152,12 @@ if __name__ == '__main__':
         if command == 'serve':
             if not replay_ready():
                 raise ValueError('无法初始化工具回传记录。')
-            ENGINE.translate('The local offline translation service is ready.')
             try:
                 with ThreadingHTTPServer(('127.0.0.1', PORT), Relay) as server:
+                    if not PORT:
+                        PORT = server.server_port
+                        atomic_json(ROOT / 'port.json', {'port': PORT})
+                    ENGINE.translate('The local offline translation service is ready.')
                     server.serve_forever()
             finally:
                 ENGINE.close()
@@ -1068,8 +1169,18 @@ if __name__ == '__main__':
             finally:
                 ENGINE.close()
         elif command == 'serve-cc-entry':
-            with CCEntryServer(('::1', CC_PORT), CCEntryConnection) as server:
+            source = local_upstream(sys.argv[2]) if len(sys.argv) > 2 else cc_entry_source()
+            host, port = source
+            entry_host = cc_entry_host(host)
+            # Bind the free loopback family on the same port that CC Switch publishes.
+            CCEntryServer.address_family = socket.AF_INET if entry_host == '127.0.0.1' else socket.AF_INET6
+            with CCEntryServer((entry_host, port), CCEntryConnection) as server:
+                server.cc_source = source
                 server.serve_forever()
+        elif command == 'check-service':
+            healthy, raw = probe(PORT, '/_health')
+            if not healthy or json.loads(raw) != {'service': 'claude-offline-translation', 'cli': True}:
+                raise ValueError('翻译服务尚未就绪。')
         elif command == 'check-translation':
             try:
                 check_translation()

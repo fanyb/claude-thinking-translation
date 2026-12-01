@@ -12,7 +12,6 @@ plist="$HOME/Library/LaunchAgents/$label.plist"
 domain="gui/$(/usr/bin/id -u)"
 service="$domain/$label"
 marker="$runtime/.installed-by-distribution"
-health_url=http://127.0.0.1:15722/_health
 python=/usr/bin/python3
 prebuilt=0
 if [[ -x "$source_dir/venv/bin/python3" && -f "$source_dir/translation-worker" ]]; then
@@ -56,8 +55,8 @@ macos=$(/usr/bin/sw_vers -productVersion)
 for path in "$runtime" "$app" "$launcher" "$plist"; do
     [[ ! -e "$path" && ! -L "$path" ]] || fail "安装位置已有文件，请保留现有版本：$path"
 done
-if /bin/launchctl print "$service" >/dev/null 2>&1 || /usr/sbin/lsof -nP -iTCP:15722 -sTCP:LISTEN -t >/dev/null 2>&1; then
-    fail '本地翻译服务已存在，或端口 15722 已被使用。'
+if /bin/launchctl print "$service" >/dev/null 2>&1; then
+    fail '本地翻译服务已存在。'
 fi
 
 temp=$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/claude-reasoning.XXXXXX")
@@ -105,6 +104,7 @@ fi
 /bin/mkdir -p -- "$(dirname -- "$runtime")" "$(dirname -- "$app")" "$(dirname -- "$launcher")" "$(dirname -- "$plist")"
 /bin/mkdir -m 700 -- "$runtime"
 owns_runtime=1
+printf '%s\n' '{"port":0}' > "$runtime/port.json"
 /usr/bin/install -m 600 "$source_dir/gateway.py" "$runtime/gateway.py"
 /usr/bin/install -m 700 "$worker" "$runtime/translation-worker"
 if (( prebuilt )); then
@@ -138,8 +138,7 @@ owns_plist=1
 /bin/launchctl bootstrap "$domain" "$plist"
 loaded=1
 for ((attempt = 0; attempt < 24; attempt++)); do
-    if /usr/bin/curl -fsS --noproxy '*' --max-time 1 "$health_url" 2>/dev/null | \
-        "$python" -c 'import json, sys; sys.exit(json.load(sys.stdin) != {"service":"claude-offline-translation", "cli":True})' 2>/dev/null; then
+    if "$python" "$runtime/gateway.py" check-service >/dev/null 2>&1; then
         : > "$marker"
         complete=1
         printf '%s\n' '安装成功。打开 ~/Applications 中的「Claude 思考翻译」，按需开启 Desktop 或 CLI 翻译。'

@@ -6,7 +6,7 @@
 
 从 [GitHub Releases](https://github.com/fanyb/claude-thinking-translation/releases/latest) 选择对应的文件。安装包自带 Python，安装过程无需终端。完成后自动打开图形面板。
 
-**v1.2.1** 在 macOS 系统离线版新增可选的 CC Switch 接入方式。Claude Desktop 继续显示中文思考，CC Switch 可以正常管理网关地址并显示配置状态。[消除 CC Switch 地址告警](#在-macos-保留翻译并消除-cc-switch-地址告警) · [支持范围](#支持范围) · [Orca 设置与恢复会话](#在-orca-中使用) · [cmux 设置与恢复会话](#在-cmux-中使用-cli)
+**v1.2.2** 会读取当前 CC Switch 的监听配置，不要求使用默认端口或固定的 Desktop 配置 ID。新安装的翻译服务自动使用空闲端口。[消除 CC Switch 地址告警](#在-macos-保留翻译并消除-cc-switch-地址告警) · [支持范围](#支持范围) · [Orca 设置与恢复会话](#在-orca-中使用) · [cmux 设置与恢复会话](#在-cmux-中使用-cli)
 
 | 系统 | 下载文件 | 安装方式 |
 | --- | --- | --- |
@@ -41,13 +41,13 @@
 
 ## 在 macOS 保留翻译并消除 CC Switch 地址告警
 
-适用于 macOS 系统离线版和提供「连接地址」设置的 CC Switch（已按 v4.0.42 验证）。CC Switch 的 Claude Desktop 页面应使用「路由」或「聚合」，本地路由仍监听默认的 IPv4 地址 `127.0.0.1:15721`。
+适用于 macOS 系统离线版和提供「连接地址」设置的 CC Switch。先在 CC Switch 的 Claude Desktop 页面启用「路由」或「聚合」。面板会读取该设备的本地监听地址和端口，以及 Claude Desktop 当前启用的 Gateway 配置。
 
 1. 在「Claude 思考翻译」的 Desktop 卡片点「准备 CC Switch 接入」，等面板提示入口已就绪。从源码安装也可运行 `python3 install.py desktop-prepare-cc-entry`。
-2. 在 CC Switch 打开「设置 → 本地路由 → 连接地址」，填入 `::1` 后点该字段旁的「保存」。这一设置对所有接入 CC Switch 本地路由的应用生效。新入口仅监听本机，桌面请求经翻译转发，其他请求原样交给 CC Switch。
-3. 等正在运行的任务结束后，完全退出并重新打开 Claude Desktop。新会话使用 `http://[::1]:15721/claude-desktop`。之后在 CC Switch 切换供应商，网关地址仍由 CC Switch 写入。新供应商需要返回可见思考内容才有译文。
+2. 先记下 CC Switch 原来的「连接地址」。打开「设置 → 本地路由 → 连接地址」，填入面板提示的地址后点该字段旁的「保存」。这一设置对所有接入 CC Switch 本地路由的应用生效。新入口仅监听本机，桌面请求经翻译转发，其他请求原样交给 CC Switch。
+3. 等正在运行的任务结束后，完全退出并重新打开 Claude Desktop。新会话使用 CC Switch 写入的地址和它当前的监听端口。之后在 CC Switch 切换供应商，网关地址仍由 CC Switch 写入。新供应商需要返回可见思考内容才有译文。
 
-需要暂时看英文时，在翻译面板点「恢复英文」，工具回传仍可使用。要恢复直连或卸载，先清空 CC Switch 的「连接地址」并保存，再退出使用翻译的会话。若 `[::1]:15721` 已被占用，面板会提示启动失败，原有连接设置保留。
+需要暂时看英文时，在翻译面板点「恢复英文」，工具回传仍可使用。要恢复直连或卸载，先还原 CC Switch 原来的「连接地址」（原来为空就清空）并保存，再退出使用翻译的会话。这个接入方式需要 CC Switch 同一端口上的另一种本机回环地址可用。如果端口已被占用，面板会提示连接失败并保留原有设置。
 
 ## 在 cmux 中使用 CLI
 
@@ -99,7 +99,7 @@ python3 install.py status
 - **macOS 系统离线引擎**先通过 `xcode-select --install` 安装 Apple 命令行工具，并在「系统设置 → 通用 → 语言与地区 → 翻译语言」下载英语（美国）和简体中文。安装后可打开 `~/Applications` 中的「Claude 思考翻译.app」操作。[Apple 离线翻译说明](https://support.apple.com/zh-cn/guide/mac-help/mchldd8b3c15/mac)
 - **CLI**运行 `python3 install.py cli-on`，再用 `python3 install.py claude` 启动会话。可继续传原来的 Claude Code 参数。macOS 系统离线版也可运行 `~/.local/bin/claude-zh`。折叠思考区可按 **Ctrl+O** 展开。切换供应商后重开会话。
 - **桌面**先在 CC Switch 的 Claude Desktop 页为供应商启用「需要模型映射」，确认能发消息。再运行 `python3 install.py desktop-on`，完全退出并重新打开 Claude，在 Code 会话打开 **Transcript view → Thinking**。CC Switch 重新应用配置后，可重新运行 `desktop-on`。[CC Switch 桌面配置指南](https://github.com/farion1231/cc-switch/blob/main/docs/user-manual/zh/2-providers/2.6-claude-desktop.md)
-- **服务**默认监听本机 `127.0.0.1:15722`。macOS 系统离线版可按上方步骤额外启用本机 `[::1]:15721`。Argos 版注册当前用户的登录启动。在无桌面会话的 Linux 环境，CLI 启动时会按需拉起服务，也可运行 `python3 install.py start`。
+- **服务**仅监听本机。新安装时由系统分配端口，服务重启后继续使用该端口。早期安装按原地址识别。macOS 系统离线版可按上方步骤额外启用 CC Switch 接入。Argos 版注册当前用户的登录启动。在无桌面会话的 Linux 环境，CLI 启动时会按需拉起服务，也可运行 `python3 install.py start`。
 
 运行 `desktop-off` 或 `cli-off` 可从后续请求恢复原文，仍经过本地服务以便回传之前已翻译的工具上下文。要回到安装前的连接，运行 `desktop-direct` 或 `cli-direct`，重启受影响的会话。完成正在用工具的旧会话，恢复直连并退出它们后，可从仓库目录运行 `python3 install.py uninstall`。卸载会删除保存在本机的工具回传缓存和离线运行环境。
 

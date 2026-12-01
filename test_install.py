@@ -1,9 +1,11 @@
 """Exercise a fresh Argos install and both gateway paths with a synthetic provider."""
-from contextlib import closing
+from contextlib import ExitStack, closing
+from errno import EADDRINUSE
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import plistlib
 from pathlib import Path
 import re
 import sqlite3
@@ -14,7 +16,7 @@ from threading import Thread
 import time
 from urllib.parse import urlencode
 
-from gateway import PORT, LOCAL_URL, serialize
+from gateway import LEGACY_PORT, desktop_url, origin, serialize, service_port
 
 
 ORIGINAL = {'type': 'thinking', 'thinking': 'The violet squirrel crossed the bridge.', 'signature': 'synthetic-signature'}
@@ -90,25 +92,27 @@ def run_tests(home, upstream, installer=None):
         return subprocess.run([*argv, *args], env=env, check=check)
 
     def post(endpoint, body=None):
-        with closing(HTTPConnection('127.0.0.1', PORT, timeout=20)) as connection:
+        with closing(HTTPConnection('127.0.0.1', port, timeout=20)) as connection:
             connection.request('POST', endpoint, body=json.dumps(body or {}), headers=AUTH)
             response = connection.getresponse()
             assert response.status == 200, response.read()
             return [json.loads(line[6:]) for line in response if line.startswith(b'data: ')]
 
-    def panel(action=None, origin=f'http://127.0.0.1:{PORT}', token=None, **headers):
-        with closing(HTTPConnection('127.0.0.1', PORT, timeout=20)) as connection:
+    def panel(action=None, request_origin=None, token=None, **headers):
+        with closing(HTTPConnection('127.0.0.1', port, timeout=20)) as connection:
             if action is None:
                 connection.request('GET', '/_panel', headers=headers)
             else:
                 connection.request('POST', '/_panel', urlencode({'csrf': token or csrf, 'action': action}),
-                                   {'Origin': origin, 'Content-Type': 'application/x-www-form-urlencoded', **headers})
+                                   {'Origin': request_origin or origin('127.0.0.1', port), 'Content-Type': 'application/x-www-form-urlencoded', **headers})
             response = connection.getresponse()
             if response.status == 200:
                 assert response.getheader('Referrer-Policy') == 'same-origin'
             return response.status, response.read().decode('utf-8')
 
-    library = (local_data if os.name == 'nt' else config) / 'Claude-3p/configLibrary'
+    mac = sys.platform == 'darwin'
+    app_data = local_data if os.name == 'nt' else home / 'Library/Application Support' if mac else config
+    library = app_data / 'Claude-3p/configLibrary'
     library.mkdir(parents=True)
     profile_id = 'aa322685-7146-4094-84a0-8742a2cc02ab'
     (library / '_meta.json').write_text(json.dumps({'appliedId': profile_id}), encoding='utf-8')
@@ -122,7 +126,7 @@ def run_tests(home, upstream, installer=None):
         db.execute('INSERT INTO settings VALUES (?, ?)', ('claude_desktop_gateway_token', TOKEN))
     db.close()
     db_before = (cc / 'cc-switch.db').read_bytes()
-    runtime = (local_data if os.name == 'nt' else data) / 'claude-thinking-translation'
+    runtime = (app_data if os.name == 'nt' or mac else data) / 'claude-thinking-translation'
     assert not runtime.exists()
     python = runtime / ('venv/python.exe' if windows_package else 'venv/Scripts/python.exe' if os.name == 'nt' else 'venv/bin/python')
     browser_log = home / 'opened-panel.txt'
@@ -133,16 +137,22 @@ def run_tests(home, upstream, installer=None):
         env.update(BROWSER=str(fake_browser), DISPLAY=':0', CTT_BROWSER_LOG=str(browser_log))
 
     try:
-        run('install', '--no-open')
+        run('install', '--engine', 'argos', '--no-open')
+        port = service_port(runtime)
+        assert port > 0 and port != LEGACY_PORT
         if installer:
             assert (runtime / '.installed-by-package').is_file()
             if not windows_package:
-                assert browser_log.read_text() == f'http://127.0.0.1:{PORT}/_panel'
+                assert browser_log.read_text() == origin('127.0.0.1', port) + '/_panel'
         run('check')
         assert json.loads(path.read_text(encoding='utf-8')) == previous
         assert not (runtime / 'cli.json').exists()
         if os.name == 'nt':
             assert list(roaming_data.glob('**/Claude Thinking Translation.lnk'))
+        elif mac:
+            shortcuts = list((home / 'Applications').glob('*.webloc'))
+            assert len(shortcuts) == 1
+            assert plistlib.loads(shortcuts[0].read_bytes())['URL'] == origin('127.0.0.1', port) + '/_panel'
         else:
             shortcut = data / 'applications/claude-thinking-translation.desktop'
             assert 'install.py" panel' in shortcut.read_text(encoding='utf-8')
@@ -150,11 +160,11 @@ def run_tests(home, upstream, installer=None):
         assert status == 200 and '直连 CC Switch' in html and '直连当前供应商' in html
         csrf = re.search(r'name="csrf" value="([^"]+)"', html)[1]
         assert panel(Host='untrusted.example')[0] == 403
-        assert panel('desktop-on', origin='https://untrusted.example')[0] == 403
+        assert panel('desktop-on', request_origin='https://untrusted.example')[0] == 403
         assert panel('desktop-on', token='wrong')[0] == 403
         assert panel('uninstall')[0] == 400
         assert json.loads(path.read_text(encoding='utf-8')) == previous
-        with closing(HTTPConnection('127.0.0.1', PORT, timeout=5)) as connection:
+        with closing(HTTPConnection('127.0.0.1', port, timeout=5)) as connection:
             connection.request('POST', '/_shutdown')
             response = connection.getresponse()
             assert response.status == 403
@@ -162,14 +172,14 @@ def run_tests(home, upstream, installer=None):
 
         status, html = panel('desktop-on')
         assert status == 200 and '已连接离线翻译' in html
-        assert json.loads(path.read_text(encoding='utf-8'))['inferenceGatewayBaseUrl'] == LOCAL_URL
+        assert json.loads(path.read_text(encoding='utf-8'))['inferenceGatewayBaseUrl'] == desktop_url('127.0.0.1', port)
         if windows_package:
             assert run('prepare-uninstall', check=False).returncode != 0
         else:
             assert run('uninstall', check=False).returncode != 0
         assert panel('cli-on')[0] == 200
         code = '''import sys, json, gateway
-gateway.os.execv = lambda exe, args: print(json.loads(args[2])['env']['ANTHROPIC_BASE_URL'].split('/cli/')[1])
+gateway.os.execv = lambda exe, args: print(json.loads(args[2])['env']['ANTHROPIC_BASE_URL'])
 def fake_call(args):
     gateway.os.execv(None, args)
     return 0
@@ -183,7 +193,10 @@ gateway.launch_cli(['--model', 'deepseek-v4-1-flash-261017'])
         settings.parent.mkdir()
         settings.write_text(json.dumps({'env': {'ANTHROPIC_BASE_URL': upstream, 'ANTHROPIC_AUTH_TOKEN': TOKEN,
                                                  'ANTHROPIC_MODEL': 'deepseek-v4-1-flash-261017'}}), encoding='utf-8')
-        ticket = subprocess.check_output([python, '-X', 'utf8', '-c', code], cwd=runtime, env=env, text=True).strip()
+        cli_url = subprocess.check_output([python, '-X', 'utf8', '-c', code], cwd=runtime, env=env, text=True).strip()
+        expected_prefix = origin('127.0.0.1', port) + '/cli/'
+        assert cli_url.startswith(expected_prefix)
+        ticket = cli_url.removeprefix(expected_prefix)
 
         for prefix, mode in (('/claude-desktop', 'desktop'), ('/cli/' + ticket, 'cli')):
             endpoint = prefix + '/v1/messages'
@@ -201,6 +214,9 @@ gateway.launch_cli(['--model', 'deepseek-v4-1-flash-261017'])
 
         assert json.loads(path.read_text(encoding='utf-8')) == previous
         assert (cc / 'cc-switch.db').read_bytes() == db_before
+        subprocess.run([python, '-X', 'utf8', '-c', 'import install; install.stop(); install.start()'],
+                       cwd=runtime, env=env, check=True)
+        assert service_port(runtime) == port and panel()[0] == 200
     finally:
         try:
             if (runtime / 'service.key').is_file():
@@ -228,7 +244,14 @@ gateway.launch_cli(['--model', 'deepseek-v4-1-flash-261017'])
 
 if __name__ == '__main__':
     installer = Path(sys.argv[1]).resolve(strict=True) if len(sys.argv) > 1 else None
-    with tempfile.TemporaryDirectory(prefix='ctt-test-') as temp, ThreadingHTTPServer(('127.0.0.1', 0), Upstream) as provider:
+    # Keep the old hard-coded port occupied throughout a fresh install.
+    with (tempfile.TemporaryDirectory(prefix='ctt-test-') as temp, ExitStack() as stack,
+          ThreadingHTTPServer(('127.0.0.1', 0), Upstream) as provider):
+        try:
+            stack.enter_context(ThreadingHTTPServer(('127.0.0.1', LEGACY_PORT), BaseHTTPRequestHandler))
+        except OSError as error:
+            if error.errno != EADDRINUSE:
+                raise
         Thread(target=provider.serve_forever, daemon=True).start()
         try:
             run_tests(Path(temp), f'http://127.0.0.1:{provider.server_port}', installer)
