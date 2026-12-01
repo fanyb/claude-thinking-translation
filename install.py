@@ -250,6 +250,7 @@ def main():
     setup.add_argument('--engine', choices=('auto', 'apple', 'argos'), default='auto')
     setup.add_argument('--no-open', action='store_true')
     for name in ('status', 'start', 'panel', 'check', 'uninstall', 'desktop-on', 'desktop-off', 'desktop-direct',
+                 'desktop-prepare-cc-entry',
                  'cli-on', 'cli-off', 'cli-direct'):
         commands.add_parser(name)
     commands.add_parser('claude').add_argument('args', nargs=argparse.REMAINDER)

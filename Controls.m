@@ -115,11 +115,13 @@
     NSTextField *title = [self label:@"Claude 思考翻译" size:24 weight:NSFontWeightSemibold];
     NSTextField *detail = [self label:@"macOS 离线英译简中" size:13 weight:NSFontWeightRegular];
     detail.textColor = NSColor.secondaryLabelColor;
-    NSTextField *desktopTitle = [self label:@"Claude Desktop · DeepSeek V4.1 Flash" size:14 weight:NSFontWeightMedium];
+    NSTextField *desktopTitle = [self label:@"Claude Desktop" size:14 weight:NSFontWeightMedium];
     self.status = [self label:@"正在读取状态…" size:16 weight:NSFontWeightSemibold];
     self.on = [self button:@"开启翻译" action:@"on"];
     self.off = [self button:@"恢复英文" action:@"off"];
     self.direct = [self button:@"恢复直连" action:@"direct"];
+    NSButton *ccEntry = [self button:@"准备 CC Switch 接入" action:@"prepare-cc-entry"];
+    ccEntry.toolTip = @"准备本机翻译入口，再到 CC Switch 保存连接地址。";
     self.notice = [self label:@"继续用过翻译的会话时，点「恢复英文」可保留工具回传。" size:12 weight:NSFontWeightRegular];
     self.notice.textColor = NSColor.secondaryLabelColor;
     NSTextField *help = [self label:@"终端运行 ~/.local/bin/claude-zh。切换 CC Switch 供应商后重开该命令。" size:12 weight:NSFontWeightRegular];
@@ -132,7 +134,7 @@
     self.cliDirect = [self button:@"CLI 恢复直连" action:@"cli-direct"];
     NSStackView *cliButtons = [NSStackView stackViewWithViews:@[self.cliOn, self.cliOff, self.cliDirect]];
     cliButtons.spacing = 10;
-    NSStackView *buttons = [NSStackView stackViewWithViews:@[self.on, self.off, self.direct]];
+    NSStackView *buttons = [NSStackView stackViewWithViews:@[self.on, self.off, self.direct, ccEntry]];
     buttons.spacing = 10;
     NSStackView *stack = [NSStackView stackViewWithViews:@[title, detail, desktopTitle, self.status, buttons,
                                                           cliTitle, self.cliStatus, cliButtons, help, self.notice]];

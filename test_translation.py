@@ -1,14 +1,18 @@
 """Worker recovery and managed launchers without a live provider."""
 from contextlib import closing
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import sqlite3
 import tempfile
+from threading import Thread
 import unittest
 from unittest.mock import patch
 
 import gateway
+from test_install import AUTH, ORIGINAL, STREAM, TOKEN, TOOL, Upstream
 
 
 class ModelTranslation(unittest.TestCase):
@@ -111,6 +115,118 @@ class ModelTranslation(unittest.TestCase):
         frames = [(gateway.serialize(e), e) for e in events]
         self.assertEqual(list(gateway.translated_events(frames, lambda _: self.fail('translated text'),
                                                        lambda *_: self.fail('cached text'))), frames)
+
+
+class CCSwitchEntry(unittest.TestCase):
+    def test_ipv6_entry_routes_desktop_and_replays_tools_after_provider_change(self):
+        class TestProvider(Upstream):
+            def do_GET(self):
+                self.respond('application/json', b'{"data":[]}', 200 if self.headers.get(
+                    'Authorization') == AUTH['Authorization'] or self.path == '/health' else 401)
+
+            def do_POST(self):
+                if self.headers['Authorization'] != AUTH['Authorization']:
+                    self.respond('application/json', b'{}', 401)
+                else:
+                    super().do_POST()
+
+            def respond(self, mime, raw, status=200):
+                if status == 200 and mime == 'text/event-stream':
+                    raw = raw.replace(gateway.serialize(STREAM[0]), gateway.serialize(self.server.events[0]))
+                super().respond(mime, raw, status)
+
+        try:
+            front = gateway.CCEntryServer(('::1', 0), gateway.CCEntryConnection)
+        except OSError as error:
+            self.skipTest(f'IPv6 loopback unavailable: {error}')
+        with (front, tempfile.TemporaryDirectory() as folder,
+              ThreadingHTTPServer(('127.0.0.1', 0), TestProvider) as cc,
+              ThreadingHTTPServer(('127.0.0.1', 0), gateway.Relay) as translator,
+              patch.object(gateway, 'CC_PORT', front.server_address[1]),
+              patch.object(gateway, 'REPLAY', Path(folder) / 'replay.sqlite3'),
+              patch.object(gateway, 'cc_key', return_value=TOKEN),
+              patch.object(gateway, 'route_settings', return_value={
+                  'original': f'http://127.0.0.1:{cc.server_port}/claude-desktop', 'enabled': True}),
+              patch.object(gateway.ENGINE, 'translate', return_value=('检查当前目录。', ''))):
+            front.cc_port = cc.server_port
+            front.translation_port = translator.server_port
+            for server in (cc, translator, front):
+                Thread(target=server.serve_forever, daemon=True).start()
+            def request(path, body=None, headers=AUTH):
+                with closing(HTTPConnection('::1', front.server_address[1], timeout=5)) as conn:
+                    conn.request('GET' if body is None else 'POST', path,
+                                 json.dumps(body) if body is not None else None, headers)
+                    reply = conn.getresponse()
+                    return reply.status, reply.read()
+
+            try:
+                self.assertTrue(gateway.cc_entry_ready())
+                self.assertEqual(request('/health', headers={})[0], 200)
+                self.assertEqual(request('/claude-desktop/v1/models', headers={})[0], 401)
+                self.assertEqual(request('/claude-desktop/v1/models')[0], 200)
+                for model in ('glm-5.3', 'deepseek-v4'):
+                    cc.events = [{**STREAM[0], 'message': {'model': model}}, *STREAM[1:]]
+                    endpoint = '/claude-desktop/v1/messages'
+                    status, response = request(endpoint, {})
+                    self.assertEqual(status, 200)
+                    events = [json.loads(line[6:]) for line in response.splitlines() if line.startswith(b'data: ')]
+                    self.assertEqual(events[0]['message']['model'], model)
+                    text = next(e['delta']['thinking'] for e in events if e.get('delta', {}).get('type') == 'thinking_delta')
+                    self.assertEqual(text, '检查当前目录。')
+                    self.assertIn(TOOL, [e.get('content_block') for e in events])
+                    self.assertEqual(request(endpoint, {'messages': [{'role': 'assistant', 'content': [
+                        {**ORIGINAL, 'thinking': text}, TOOL]}]}), (200, gateway.serialize(STREAM[-1])))
+                passthrough = (200, b''.join(map(gateway.serialize, cc.events)))
+                self.assertEqual(request('/v1/messages', {}), passthrough)
+            finally:
+                for server in (front, translator, cc):
+                    server.shutdown()
+
+    def test_preparation_keeps_cc_switch_profile_owned_by_cc_switch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            profile = root / (gateway.CC_PROFILE_ID + '.json')
+            route = root / 'route.json'
+            launch_agent = root / 'agent.plist'
+            db = root / 'cc-switch.db'
+            original_url = f'http://127.0.0.1:{gateway.CC_PORT}/claude-desktop'
+            starting_profile = {'inferenceGatewayBaseUrl': original_url}
+            gateway.atomic_json(profile, starting_profile)
+            (root / 'translation-worker').touch()
+            with (patch.object(gateway.sys, 'platform', 'darwin'), patch.object(gateway.os, 'getuid',
+                       create=True, return_value=501),
+                  patch.object(gateway, 'ROOT', root), patch.object(gateway, 'ROUTE', route),
+                  patch.object(gateway, 'CC_DB', db), patch.object(gateway, 'cc_key', return_value=TOKEN),
+                  patch.object(gateway, 'cc_entry_plist', return_value=launch_agent),
+                  patch.object(gateway, 'desktop_library', return_value=root / 'profiles'),
+                  patch.object(gateway, 'active_profile', return_value=(profile, starting_profile)) as active,
+                  patch.object(gateway, 'probe', return_value=(True, b'{"service":"claude-offline-translation"}')),
+                  patch.object(gateway, 'cc_entry_ready', return_value=True) as ready,
+                  patch.object(gateway, 'sleep'), patch.object(gateway, 'replay_ready', return_value=True),
+                  patch.object(gateway, 'check_translation'), patch.object(gateway.subprocess, 'run') as launchctl):
+                launchctl.return_value.returncode = 1
+                ready.return_value = False
+                with self.assertRaisesRegex(ValueError, '15721'):
+                    gateway.prepare_cc_entry()
+                self.assertFalse(route.exists())
+                self.assertFalse(launch_agent.exists())
+                self.assertEqual(launchctl.call_args.args[0][1], 'bootout')
+                ready.return_value = True
+                self.assertIn('::1', gateway.prepare_cc_entry())
+                self.assertEqual(gateway.load(profile), starting_profile)
+                self.assertEqual(gateway.load(route), {'original': original_url, 'enabled': True})
+                active.return_value = (profile, {'inferenceGatewayBaseUrl': gateway.CC_DESKTOP_URL})
+                self.assertEqual(gateway.set_mode('status'), '离线翻译已开启')
+                self.assertEqual(gateway.set_mode('direct'), gateway.CC_RESTORE)
+                gateway.set_mode('off')
+                self.assertEqual(gateway.set_mode('status'), '已恢复英文')
+                gateway.set_mode('on')
+                self.assertEqual(gateway.set_mode('status'), '离线翻译已开启')
+                gateway.atomic_json(db.with_name('settings.json'), {'proxyClientHost': '::1'})
+                with self.assertRaisesRegex(ValueError, '清空连接地址'):
+                    gateway.check_detached()
+                gateway.atomic_json(db.with_name('settings.json'), {})
+                gateway.check_detached()
 
 
 class OrcaLauncher(unittest.TestCase):

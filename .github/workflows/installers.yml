@@ -8,7 +8,7 @@ on:
     inputs:
       version:
         description: Installer version
-        default: '1.2.0'
+        default: '1.2.1'
         required: true
 
 permissions:
@@ -43,7 +43,7 @@ jobs:
       - name: Build installer
         shell: bash
         env:
-          CTT_VERSION: ${{ inputs.version || '1.2.0' }}
+          CTT_VERSION: ${{ inputs.version || '1.2.1' }}
         run: |
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then CTT_VERSION="${GITHUB_REF_NAME#v}"; fi
           python -X utf8 packaging/build.py "$CTT_VERSION"

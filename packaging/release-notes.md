@@ -1,14 +1,12 @@
-## v1.2.0 更新
+## v1.2.1 更新
 
-Desktop 和 CLI 统一按 Anthropic Messages 协议中的可见 `thinking` 文本翻译，移除模型名称白名单，修复 GLM-5.4 被原样转发的问题。GLM、DeepSeek、豆包、Kimi、OpenAI 等，只要供应商或 CC Switch 返回相同格式的思考文本，就使用同一套翻译逻辑，不需要为每个新模型补正则。
+macOS 系统离线版新增「准备 CC Switch 接入」。在面板准备入口后，到 CC Switch 的「设置 → 本地路由 → 连接地址」填 `::1` 并保存。等当前任务结束后重开 Claude Desktop，即可通过本机翻译入口使用中文思考。CC Switch 管理桌面端的网关地址和供应商，地址一致后黄条消失。[设置与恢复直连说明](https://github.com/fanyb/claude-thinking-translation#在-macos-保留翻译并消除-cc-switch-地址告警)
 
-新增 Orca 兼容：翻译启动器能合并 Orca 自动附加的 `fastMode` 与 `user,project,local` 设置来源，保留模型、恢复会话、权限和其他原生参数。显式自定义连接设置仍沿用用户配置。[Orca 设置与恢复会话说明](https://github.com/fanyb/claude-thinking-translation#在-orca-中使用)
+支持提供「连接地址」设置的 CC Switch，路由监听使用默认的 `127.0.0.1:15721`。该连接地址对所有接入 CC Switch 本地路由的应用生效，桌面请求走翻译，其他请求交给 CC Switch。卸载前请先清空连接地址并退出使用翻译的会话。
 
-签名、加密上下文、工具参数和最终答案保持原样；回传时恢复思考原文。兼容供应商重复使用签名的情况，也保留旧版翻译历史的回传支持。OpenAI 通常只公开思考摘要，需要上游启用摘要；没有返回可见文本时没有内容可译，无法翻译未公开或加密的内部推理。
+保留 v1.2.0 的通用思考翻译、Orca 与 cmux 支持。Windows 和 Linux 继续使用原有翻译入口，本次地址告警修复适用于 macOS 系统离线版。
 
-README 补充了 Desktop 缓存旧网关地址的排查方法：在官方配置页应用翻译地址后，按提示重新启动 Claude。先完成正在运行的任务，历史英文不会重新翻译。保留 cmux 启动与恢复会话支持，以及 v1.1.2 的离线翻译工作进程自动恢复机制。[cmux 设置与恢复会话说明](https://github.com/fanyb/claude-thinking-translation#在-cmux-中使用-cli)
-
-本次已在 Mac 上通过 Orca 的 GLM-5.4、Desktop Gateway 的 Ark GLM-5.3 中文思考、工具调用和后续回复验证。OpenAI 的验证覆盖转换后的协议和加密上下文回传，未做真实 OpenAI 供应商调用；独立 CLI 供应商测试遇到过 `529 overloaded`，未计为通过。cmux 本次只验证共享逻辑，未开启其外部控制权限。各平台构建执行兼容测试与协议自检，Windows、Linux 另执行隔离安装、开关、工具回传及卸载测试。
+新入口的隔离测试覆盖地址检查、供应商切换时的协议回放、中文流输出与工具回传。此前同一接法在本机消除了 CC Switch 黄条，用 Claude Desktop 自带的引擎通过真实火山 GLM-5.3 验证了中文思考、工具调用和后续回复。尚未完成新入口下的桌面界面与第二家真实供应商验证。
 
 ## 选电脑对应的安装包
 

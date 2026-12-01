@@ -29,23 +29,15 @@ fi
 
 if [[ ${1:-} == --uninstall ]]; then
     [[ -f "$marker" ]] || fail '找不到通过这个安装包装好的版本。'
-    "$python" - "$health_url" <<'PY'
-import json
-from pathlib import Path
-import sys
-
-relay = sys.argv[1].removesuffix('/_health') + '/claude-desktop'
-library = Path.home() / 'Library/Application Support/Claude-3p/configLibrary'
-try:
-    for path in library.glob('*.json'):
-        if path.name.startswith('_'):
-            continue
-        url = json.loads(path.read_bytes()).get('inferenceGatewayBaseUrl')
-        if isinstance(url, str) and url.rstrip('/') == relay:
-            sys.exit('有 Claude Desktop 配置还在使用翻译。请在 CC Switch 中重新应用该配置，或把它设为当前 Gateway 后点「恢复直连」，再重试。')
-except (OSError, ValueError, AttributeError):
-    sys.exit('无法核对 Claude Desktop 的 Gateway 配置。请修复该配置后重试。')
-PY
+    "$python" "$runtime/gateway.py" check-detached
+    cc_label=local.codex.claude-offline-translation-cc-switch
+    cc_plist="$HOME/Library/LaunchAgents/$cc_label.plist"
+    if [[ -f "$cc_plist" ]]; then
+        if /bin/launchctl print "$domain/$cc_label" >/dev/null 2>&1; then
+            /bin/launchctl bootout "$domain/$cc_label"
+        fi
+        /bin/rm -f -- "$cc_plist"
+    fi
     if /bin/launchctl print "$service" >/dev/null 2>&1; then
         /bin/launchctl bootout "$service"
     fi
